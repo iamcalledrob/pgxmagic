@@ -166,3 +166,15 @@ func TestLocker(t *testing.T) {
 		require.EqualValues(t, l.conn.pool.Stat().AcquiredConns(), 0)
 	})
 }
+
+// Postgres is finnicky regarding oids, ensure that any string can be hashed into a suitable oid
+func FuzzLockName(f *testing.F) {
+	f.Fuzz(func(t *testing.T, s string) {
+		l := newTestLocker(t)
+		err := l.Lock(t.Context(), s)
+		require.NoError(t, err)
+
+		err = l.Unlock(t.Context(), s)
+		require.NoError(t, err)
+	})
+}

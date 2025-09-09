@@ -76,8 +76,8 @@ func (l *Locker) TryLock(ctx context.Context, name string) (acquired bool, err e
 		WITH already_held_by_this_session AS (
 			SELECT 1 FROM pg_locks
 				WHERE locktype = 'advisory'
-				  AND classid = $1::oid
-				  AND objid = $2::oid
+				  AND classid = $1::int
+				  AND objid = $2::int
 				  AND pid = pg_backend_pid()
 				  AND granted = true
 		)
@@ -144,7 +144,7 @@ func (l *Locker) lockId(name string) (classid, objid int32) {
 	id := int64(h.Sum64())
 
 	classid = int32(id >> 32)
-	objid = int32(id & 0xFFFFFF)
+	objid = int32(id)
 	return classid, objid
 }
 
