@@ -2,6 +2,7 @@ package pgxmagic
 
 import (
 	"github.com/caddyserver/certmagic"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"io/fs"
@@ -371,12 +372,19 @@ func newCleanStorage(t testing.TB) certmagic.Storage {
 	return s
 }
 
-func newTestPool(t testing.TB) *pgxpool.Pool {
+func newTestPool(t testing.TB, tracers ...pgx.QueryTracer) *pgxpool.Pool {
+	t.Helper()
 	connString := os.Getenv("TEST_DATABASE_URL")
 	if connString == "" {
 		t.Skip("TEST_DATABASE_URL not set, skipping test")
 	}
-	pool, err := pgxpool.New(t.Context(), connString)
+	cfg, err := pgxpool.ParseConfig(connString)
+	require.NoError(t, err)
+	if len(tracers) > 0 {
+		require.Len(t, tracers, 1)
+		cfg.ConnConfig.Tracer = tracers[0]
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	require.NoError(t, err)
 	return pool
 }

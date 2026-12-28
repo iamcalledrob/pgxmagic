@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"hash/fnv"
-	"math"
 	"sync"
 	"time"
 )
@@ -22,7 +21,9 @@ import (
 // In the real world this should be fine -- CertMagic uses locks to reduce redundant expensive work rather than
 // to prevent data races, and postgres connections tend to be extremely stable.
 type Locker struct {
-	mu   sync.Mutex // guards concurrent usage of the underlying conn - can't send two queries at once
+	// Hold mu from acquisition through release so a failed query cannot
+	// invalidate a connection already borrowed by a waiting caller.
+	mu   sync.Mutex
 	conn *connRefCounter
 }
 
@@ -54,6 +55,9 @@ try:
 }
 
 func (l *Locker) TryLock(ctx context.Context, name string) (acquired bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	// A single *pgxpool.Conn must be acquired while lock is held, as locks are session-level.
 	// Releasing the conn back into the pool risk the conn being closed and its locks being released.
 	var conn *pgxpool.Conn
@@ -62,9 +66,6 @@ func (l *Locker) TryLock(ctx context.Context, name string) (acquired bool, err e
 		err = fmt.Errorf("acquiring conn ref: %w", err)
 		return
 	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	// pg_locks deals in 2x 32bit oids. pg_try_advisory_lock(bigint) exists for convenience only.
 	classid, objid := l.lockId(name)
@@ -87,9 +88,7 @@ func (l *Locker) TryLock(ctx context.Context, name string) (acquired bool, err e
 		END`
 	err = conn.QueryRow(ctx, sql, classid, objid).Scan(&acquired)
 	if err != nil {
-		// Assume all errors are terminal to the connection
-		// Release all refs to ensure underlying *pgxpool.Conn gets released - prevent reuse of broken conn.
-		l.conn.releaseAllRefs()
+		l.conn.releaseRef()
 
 		err = fmt.Errorf("pg_try_advisory_lock: %w", err)
 		return
@@ -108,6 +107,9 @@ func (l *Locker) TryLock(ctx context.Context, name string) (acquired bool, err e
 }
 
 func (l *Locker) Unlock(ctx context.Context, name string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	// Acquire a conn reference for the unlock op.
 	// This is *additional* to the ref acquired in Lock.
 	conn, err := l.conn.acquireRef(ctx)
@@ -116,24 +118,19 @@ func (l *Locker) Unlock(ctx context.Context, name string) error {
 	}
 	defer l.conn.releaseRef()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	// Note: this can return an error but still unlock,
 	// e.g. if the network connection failed after unlock succeeded.
 	classid, objid := l.lockId(name)
-	_, err = conn.Exec(ctx, "SELECT pg_advisory_unlock($1, $2)", classid, objid)
+	var unlocked bool
+	err = conn.QueryRow(ctx, "SELECT pg_advisory_unlock($1, $2)", classid, objid).Scan(&unlocked)
 	if err != nil {
-		// Conn gets auto-closed when pgx detects it is no longer usable.
-		// Release all refs to ensure underlying *pgxpool.Conn gets released - prevent reuse of broken conn.
-		l.conn.releaseAllRefs()
-
 		return fmt.Errorf("pg_advisory_unlock: %w", err)
 	}
-	// Unlock succeeded, or lock was somehow not held in postgres, maybe server restarted?)
 
-	// Remove the ref originally added by the successful Lock.
-	l.conn.releaseRef()
+	// An unlock for a lost session must not drop another lock's reference.
+	if unlocked {
+		l.conn.releaseRef()
+	}
 
 	return nil
 }
@@ -156,7 +153,7 @@ func (l *Locker) lockId(name string) (classid, objid int32) {
 type connRefCounter struct {
 	pool *pgxpool.Pool
 
-	mu    sync.Mutex
+	// Protected by Locker.mu.
 	count int
 	conn  *pgxpool.Conn
 }
@@ -166,43 +163,37 @@ func newRefCounter(pool *pgxpool.Pool) *connRefCounter {
 }
 
 func (c *connRefCounter) acquireRef(ctx context.Context) (*pgxpool.Conn, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c.conn != nil && c.conn.Conn().IsClosed() {
+		// Session-level locks disappear with the connection.
+		c.releaseAllRefs()
+	}
+	if c.conn == nil {
+		conn, err := c.pool.Acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.conn = conn
+	}
 
 	c.count++
-
-	// Conn already acquired
-	if c.count > 1 {
-		if !c.conn.Conn().IsClosed() {
-			return c.conn, nil
-		}
-		// ...but it failed and was closed.
-		// Release back to the pool and replace it below, so the caller gets a working conn.
-		c.conn.Release()
-	}
-
-	var err error
-	c.conn, err = c.pool.Acquire(ctx)
-	return c.conn, err
-}
-
-func (c *connRefCounter) releaseRefs(n int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.count = max(0, c.count-n)
-
-	// Conn is still needed
-	if c.count > 0 {
-		return
-	}
-
-	c.conn.Release()
+	return c.conn, nil
 }
 
 func (c *connRefCounter) releaseRef() {
-	c.releaseRefs(1)
+	if c.conn == nil {
+		return // The session and all its references were already lost.
+	}
+	c.count--
+	// A canceled query can leave the session open with other locks held.
+	if c.count == 0 || c.conn.Conn().IsClosed() {
+		c.releaseAllRefs()
+	}
 }
 
 func (c *connRefCounter) releaseAllRefs() {
-	c.releaseRefs(math.MaxInt)
+	if c.conn != nil {
+		c.conn.Release()
+		c.conn = nil
+	}
+	c.count = 0
 }
